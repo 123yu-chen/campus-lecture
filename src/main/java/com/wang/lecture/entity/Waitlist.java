@@ -12,7 +12,11 @@ public class Waitlist {
     private Long id;
     private Long activityId;
     private String studentNo;
+    private Long batchNo;
+    private Integer creditScoreSnapshot;
+    private Long randomOrder;
     private Integer status;
+    private String skipReason;
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
 
@@ -40,12 +44,44 @@ public class Waitlist {
         this.studentNo = studentNo;
     }
 
+    public Long getBatchNo() {
+        return batchNo;
+    }
+
+    public void setBatchNo(Long batchNo) {
+        this.batchNo = batchNo;
+    }
+
+    public Integer getCreditScoreSnapshot() {
+        return creditScoreSnapshot;
+    }
+
+    public void setCreditScoreSnapshot(Integer creditScoreSnapshot) {
+        this.creditScoreSnapshot = creditScoreSnapshot;
+    }
+
+    public Long getRandomOrder() {
+        return randomOrder;
+    }
+
+    public void setRandomOrder(Long randomOrder) {
+        this.randomOrder = randomOrder;
+    }
+
     public Integer getStatus() {
         return status;
     }
 
     public void setStatus(Integer status) {
         this.status = status;
+    }
+
+    public String getSkipReason() {
+        return skipReason;
+    }
+
+    public void setSkipReason(String skipReason) {
+        this.skipReason = skipReason;
     }
 
     public LocalDateTime getCreatedAt() {

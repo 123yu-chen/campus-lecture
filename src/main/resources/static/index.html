@@ -978,17 +978,19 @@
         waitBox.innerHTML = `
           <table>
             <thead>
-              <tr><th>排队号</th><th>讲座名称</th><th>讲座状态</th><th>候补状态</th><th>入队时间</th><th>操作</th></tr>
+              <tr><th>排队号</th><th>候补批次</th><th>讲座名称</th><th>讲座状态</th><th>候补状态</th><th>入队时间</th><th>操作</th></tr>
             </thead>
             <tbody>
               ${waitList.map(w => {
                 const title = w.activityTitle || ('讲座 #' + w.activityId);
+                const reasonHtml = w.skipReason ? `<div style="font-size:11px;color:#b91c1c;margin-top:2px;">${escapeHtml(w.skipReason)}</div>` : '';
                 return `
                   <tr>
                     <td>#${w.id}</td>
+                    <td><span class="badge b-blue">第 ${w.batchNo || 1} 批</span></td>
                     <td>${escapeHtml(title)}</td>
                     <td>${activityStatusBadge(w.activityStatus)}</td>
-                    <td>${waitlistBadge(w.status)}</td>
+                    <td>${waitlistBadge(w.status)}${reasonHtml}</td>
                     <td>${formatTime(w.createdAt)}</td>
                     <td>
                       ${w.status === 0 ? `<button class="btn btn-outline btn-sm" onclick="cancelWaitlist(${w.activityId})">退出候补</button>` : '<span style="color:#94a3b8">—</span>'}
@@ -1022,7 +1024,8 @@
     async function joinWaitlist(activityId) {
       if (!ensureStudentLogin()) return;
       const res = await api(`/api/reservation/waitlist?activityId=${activityId}`, { method: 'POST' }, 'student');
-      toast(res.code === 0 ? '已加入候补队列！有空额时将按「高信用优先、同分随机」自动补位' : res.message, res.code === 0);
+      const batchTip = res.data && res.data.batchNo ? `（第 ${res.data.batchNo} 批，3秒窗口）` : '';
+      toast(res.code === 0 ? `已加入候补队列${batchTip}！窗口关闭后按「批次优先、高信用优先、同分随机」自动补位` : res.message, res.code === 0);
       refreshCurrentView();
     }
 
@@ -1396,7 +1399,8 @@
       const map = {
         0: '<span class="badge b-amber">排队中</span>',
         1: '<span class="badge b-green">已自动转正</span>',
-        2: '<span class="badge b-gray">已取消候补</span>'
+        2: '<span class="badge b-gray">已取消候补</span>',
+        3: '<span class="badge b-red">资格失效跳过</span>'
       };
       return map[status] || status;
     }

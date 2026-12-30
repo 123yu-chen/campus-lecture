@@ -60,14 +60,30 @@ VALUES
 ('2428424146', '王晨宇', '软件学院', '软件工程2024级Java3班', '11223344556677889900aabb$8a7f7b4f7572078562a0ea137e435d73efff4e9f665c59ccbae375fbe95a17de', 100, 0),
 ('2428424147', '测试同学', '软件学院', '软件工程2024级Java3班', '223344556677889900aabbcc$96d5e0bb738b0a17b909a1e153e25f3cf9c3aa2c6f16d6e23c3cfef982d0b44e', 100, 0);
 
+CREATE TABLE IF NOT EXISTS waitlist_batch (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY COMMENT '主键ID',
+    activity_id BIGINT NOT NULL COMMENT '讲座ID',
+    batch_no BIGINT NOT NULL COMMENT '讲座内递增批次编号',
+    opened_at DATETIME(3) NOT NULL COMMENT '批次窗口开启时间',
+    closed_at DATETIME(3) NOT NULL COMMENT '批次窗口关闭时间',
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '创建时间',
+    UNIQUE KEY uk_activity_batch (activity_id, batch_no),
+    KEY idx_activity_closed (activity_id, closed_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='候补短时间窗口批次表';
+
 CREATE TABLE IF NOT EXISTS waitlist (
-    id BIGINT AUTO_INCREMENT PRIMARY KEY COMMENT '主键ID（同时决定排队先后顺序）',
+    id BIGINT AUTO_INCREMENT PRIMARY KEY COMMENT '主键ID',
     activity_id BIGINT NOT NULL COMMENT '讲座ID',
     student_no VARCHAR(32) NOT NULL COMMENT '学号',
-    status TINYINT NOT NULL DEFAULT 0 COMMENT '状态：0排队中 1已自动转正 2已取消候补',
-    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '入队时间',
+    batch_no BIGINT NOT NULL DEFAULT 1 COMMENT '候补批次编号',
+    credit_score_snapshot INT NOT NULL DEFAULT 100 COMMENT '入队时信用分快照',
+    random_order BIGINT NOT NULL DEFAULT 0 COMMENT '同批次同信用分持久化随机排序值',
+    status TINYINT NOT NULL DEFAULT 0 COMMENT '状态：0排队中 1已自动转正 2主动取消候补 3资格失效已跳过',
+    skip_reason VARCHAR(128) NULL COMMENT '转正跳过原因',
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '入队时间',
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
-    KEY idx_activity_status_id (activity_id, status, id)
+    KEY idx_activity_status_id (activity_id, status, id),
+    KEY idx_waitlist_priority (activity_id, status, batch_no, credit_score_snapshot, random_order, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='讲座候补队列表';
 
 CREATE TABLE IF NOT EXISTS admin_user (
