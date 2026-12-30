@@ -237,7 +237,7 @@ public class ReservationService {
             return Result.fail("该讲座已被主办方取消");
         }
 
-        // 1. 找到这条有效的预约记录，把状态改成 3（已取消）
+        // 1. 找到这条有效的预约记录，并通过条件原子更新抢占“1 -> 3”状态变更权（防并发重复取消）
         QueryWrapper<Reservation> resQuery = new QueryWrapper<>();
         resQuery.eq("activity_id", activityId)
                 .eq("student_no", studentNo)
@@ -246,10 +246,16 @@ public class ReservationService {
         if (reservation == null) {
             return Result.fail("未找到可取消的预约记录");
         }
-        reservation.setStatus(3);
-        reservationMapper.updateById(reservation);
+        UpdateWrapper<Reservation> cancelUpdate = new UpdateWrapper<>();
+        cancelUpdate.eq("id", reservation.getId())
+                .eq("status", 1)
+                .set("status", 3);
+        int changed = reservationMapper.update(null, cancelUpdate);
+        if (changed == 0) {
+            return Result.fail("该预约已被取消或已签到，请勿重复操作");
+        }
 
-        // 2. 尝试顺位补给候补第 1 位，否则退回名额池
+        // 2. 只有成功抢占状态变更权的请求，才允许顺位补给候补或退回名额池
         String promotedStudent = promoteNextOrRestoreQuota(activityId);
         if (promotedStudent != null) {
             return Result.ok("取消成功，名额已自动补位给候补同学：" + promotedStudent);
@@ -300,8 +306,14 @@ public class ReservationService {
             return Result.fail("该预约已取消或已超时释放，无法签到");
         }
 
-        reservation.setStatus(2);
-        reservationMapper.updateById(reservation);
+        // 条件原子更新“1 -> 2”，防并发签到与超时释放冲突
+        UpdateWrapper<Reservation> checkinUpdate = new UpdateWrapper<>();
+        checkinUpdate.eq("id", reservation.getId())
+                .eq("status", 1)
+                .set("status", 2);
+        if (reservationMapper.update(null, checkinUpdate) == 0) {
+            return Result.fail("签到状态已变更，请刷新后查看");
+        }
         return Result.ok("现场动态码核验通过，签到成功！");
     }
 
@@ -327,11 +339,19 @@ public class ReservationService {
             return Result.ok("当前没有超时未签到的预约记录");
         }
 
+        int releasedCount = 0;
         int promotedCount = 0;
         int restoredCount = 0;
         for (Reservation item : uncheckedList) {
-            item.setStatus(4); // 4 = 超时释放
-            reservationMapper.updateById(item);
+            // 条件原子抢占“1 -> 4”，确保每个未签到名额只扣分一次、只释放一次
+            UpdateWrapper<Reservation> releaseUpdate = new UpdateWrapper<>();
+            releaseUpdate.eq("id", item.getId())
+                    .eq("status", 1)
+                    .set("status", 4);
+            if (reservationMapper.update(null, releaseUpdate) == 0) {
+                continue;
+            }
+            releasedCount++;
 
             // 爽约扣减信用分（每次 -20 分，最低 0 分）并累计爽约次数
             UpdateWrapper<Student> penalty = new UpdateWrapper<>();
@@ -346,7 +366,10 @@ public class ReservationService {
                 restoredCount++;
             }
         }
-        return Result.ok("已释放 " + uncheckedList.size() + " 个未签到名额（已扣除爽约学生各 "
+        if (releasedCount == 0) {
+            return Result.ok("未签到记录已被其他请求处理完毕");
+        }
+        return Result.ok("已释放 " + releasedCount + " 个未签到名额（已扣除爽约学生各 "
                 + NO_SHOW_PENALTY + " 信用分）：自动补位 " + promotedCount + " 人，退回名额池 " + restoredCount + " 个");
     }
 
@@ -432,29 +455,72 @@ public class ReservationService {
     }
 
     private String promoteNextOrRestoreQuota(Long activityId) {
-        QueryWrapper<Waitlist> waitQuery = new QueryWrapper<>();
-        waitQuery.eq("activity_id", activityId)
-                .eq("status", 0)
-                .orderByAsc("id")
-                .last("LIMIT 1");
-        Waitlist next = waitlistMapper.selectOne(waitQuery);
-
-        if (next != null) {
-            next.setStatus(1);
-            waitlistMapper.updateById(next);
-
-            QueryWrapper<Reservation> existingQuery = new QueryWrapper<>();
-            existingQuery.eq("activity_id", activityId).eq("student_no", next.getStudentNo());
-            Reservation existing = reservationMapper.selectOne(existingQuery);
-            upsertActiveReservation(activityId, next.getStudentNo(), existing);
-            return next.getStudentNo();
+        Activity activity = activityMapper.selectById(activityId);
+        if (activity == null || (activity.getStatus() != 1 && activity.getStatus() != 2)) {
+            return null;
         }
 
+        while (true) {
+            // 1. 事务内通过 FOR UPDATE 行锁锁定候补队首（命中 idx_activity_status_id 复合索引），防止并发双转正
+            QueryWrapper<Waitlist> waitQuery = new QueryWrapper<>();
+            waitQuery.eq("activity_id", activityId)
+                    .eq("status", 0)
+                    .orderByAsc("id")
+                    .last("LIMIT 1 FOR UPDATE");
+            Waitlist next = waitlistMapper.selectOne(waitQuery);
+            if (next == null) {
+                break;
+            }
+
+            String candidateNo = next.getStudentNo();
+            // 2. 转正前二次资格校验：信用分、重复预约与同期讲座时间冲突
+            if (!isEligibleForPromotion(candidateNo, activity)) {
+                UpdateWrapper<Waitlist> skipUpdate = new UpdateWrapper<>();
+                skipUpdate.eq("id", next.getId())
+                        .eq("status", 0)
+                        .set("status", 2);
+                waitlistMapper.update(null, skipUpdate);
+                continue;
+            }
+
+            // 3. 条件原子抢占该候补单状态（0 -> 1）
+            UpdateWrapper<Waitlist> claimUpdate = new UpdateWrapper<>();
+            claimUpdate.eq("id", next.getId())
+                    .eq("status", 0)
+                    .set("status", 1);
+            if (waitlistMapper.update(null, claimUpdate) == 0) {
+                continue;
+            }
+
+            // 4. 写入或恢复正式预约单
+            QueryWrapper<Reservation> existingQuery = new QueryWrapper<>();
+            existingQuery.eq("activity_id", activityId).eq("student_no", candidateNo);
+            Reservation existing = reservationMapper.selectOne(existingQuery);
+            upsertActiveReservation(activityId, candidateNo, existing);
+            return candidateNo;
+        }
+
+        // 无合格候补者：将名额安全退回名额池（兜底保证 remaining_quota 不超过 total_quota）
         UpdateWrapper<Activity> restore = new UpdateWrapper<>();
         restore.eq("id", activityId)
+                .apply("remaining_quota < total_quota")
                 .setSql("remaining_quota = remaining_quota + 1, version = version + 1");
         activityMapper.update(null, restore);
         return null;
+    }
+
+    private boolean isEligibleForPromotion(String studentNo, Activity target) {
+        if (checkStudentCredit(studentNo) != null) {
+            return false;
+        }
+        QueryWrapper<Reservation> dupQuery = new QueryWrapper<>();
+        dupQuery.eq("activity_id", target.getId())
+                .eq("student_no", studentNo)
+                .in("status", 1, 2);
+        if (reservationMapper.selectCount(dupQuery) > 0) {
+            return false;
+        }
+        return checkTimeConflict(studentNo, target) == null;
     }
 
     private Map<Long, Activity> loadActivityMap() {
