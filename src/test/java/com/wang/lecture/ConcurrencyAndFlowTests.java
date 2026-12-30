@@ -182,6 +182,56 @@ class ConcurrencyAndFlowTests {
         }
     }
 
+    @Test
+    void testWaitlistPrioritizesHigherCreditScoreAndRandomizesTie() {
+        String tag = "TP" + UUID.randomUUID().toString().substring(0, 6).toUpperCase();
+        Activity act = insertTestActivity("信用优先与同分随机测试-" + tag, 1, LocalDateTime.now().plusDays(18));
+
+        String holder = tag + "H";
+        String lowCreditFirst = tag + "L";  // 先加入候补，但信用分 80
+        String highCreditLater = tag + "G"; // 后加入候补，但信用分 100
+        String tieA = tag + "1";            // 同为 80 分候补 A
+        String tieB = tag + "2";            // 同为 80 分候补 B
+        List<String> students = List.of(holder, lowCreditFirst, highCreditLater, tieA, tieB);
+        insertTestStudent(holder, 100);
+        insertTestStudent(lowCreditFirst, 80);
+        insertTestStudent(highCreditLater, 100);
+        insertTestStudent(tieA, 80);
+        insertTestStudent(tieB, 80);
+
+        try {
+            // 1. 演示“高信用分优先”：即使 lowCreditFirst(80分) 先入队，也必须优先转正后入队的 highCreditLater(100分)
+            assertEquals(0, reservationService.book(act.getId(), holder).code());
+            assertEquals(0, reservationService.joinWaitlist(act.getId(), lowCreditFirst).code());
+            assertEquals(0, reservationService.joinWaitlist(act.getId(), highCreditLater).code());
+
+            Result<String> firstCancel = reservationService.cancel(act.getId(), holder);
+            assertEquals(0, firstCancel.code());
+            assertTrue(firstCancel.data().contains(highCreditLater),
+                    "应优先转正信用分更高的 " + highCreditLater + "，实际：" + firstCancel.data());
+
+            // 2. 演示“同分随机抽签”：现在队列中剩余 lowCreditFirst(80)、再加入 tieA(80) 与 tieB(80)，三者同为 80 分
+            assertEquals(0, reservationService.joinWaitlist(act.getId(), tieA).code());
+            assertEquals(0, reservationService.joinWaitlist(act.getId(), tieB).code());
+
+            Result<String> secondCancel = reservationService.cancel(act.getId(), highCreditLater);
+            assertEquals(0, secondCancel.code());
+            List<String> sameScorePool = List.of(lowCreditFirst, tieA, tieB);
+            boolean pickedFromPool = sameScorePool.stream().anyMatch(no -> secondCancel.data().contains(no));
+            assertTrue(pickedFromPool, "同分候补应从 80 分候选池中随机转正一人，实际：" + secondCancel.data());
+
+            long activeReservations = reservationMapper.selectCount(
+                    new QueryWrapper<Reservation>().eq("activity_id", act.getId()).eq("status", 1));
+            long remainingWaitlist = waitlistMapper.selectCount(
+                    new QueryWrapper<Waitlist>().eq("activity_id", act.getId()).eq("status", 0));
+            assertEquals(1L, activeReservations, "全过程应始终只有 1 条有效正式预约");
+            assertEquals(2L, remainingWaitlist, "3 名同分候补转正 1 人后应剩 2 人继续排队");
+            assertEquals(0, activityMapper.selectById(act.getId()).getRemainingQuota());
+        } finally {
+            cleanup(List.of(act.getId()), students);
+        }
+    }
+
     @FunctionalInterface
     private interface BoolSupplier {
         boolean run();

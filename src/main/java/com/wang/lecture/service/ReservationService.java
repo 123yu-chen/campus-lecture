@@ -11,6 +11,7 @@ import com.wang.lecture.mapper.ActivityMapper;
 import com.wang.lecture.mapper.ReservationMapper;
 import com.wang.lecture.mapper.StudentMapper;
 import com.wang.lecture.mapper.WaitlistMapper;
+import java.security.SecureRandom;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -27,6 +28,7 @@ public class ReservationService {
     private static final int MIN_CREDIT_SCORE = 60;
     private static final int NO_SHOW_PENALTY = 20;
     private static final DateTimeFormatter SHORT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+    private static final SecureRandom RANDOM = new SecureRandom();
 
     private final ActivityMapper activityMapper;
     private final ReservationMapper reservationMapper;
@@ -255,10 +257,10 @@ public class ReservationService {
             return Result.fail("该预约已被取消或已签到，请勿重复操作");
         }
 
-        // 2. 只有成功抢占状态变更权的请求，才允许顺位补给候补或退回名额池
+        // 2. 只有成功抢占状态变更权的请求，才允许按“高信用优先、同分随机”规则补位或退回名额池
         String promotedStudent = promoteNextOrRestoreQuota(activityId);
         if (promotedStudent != null) {
-            return Result.ok("取消成功，名额已自动补位给候补同学：" + promotedStudent);
+            return Result.ok("取消成功，已按「高信用优先、同分随机」规则自动补位给候补同学：" + promotedStudent);
         }
         return Result.ok("取消成功，名额已退回名额池");
     }
@@ -460,44 +462,61 @@ public class ReservationService {
             return null;
         }
 
-        while (true) {
-            // 1. 事务内通过 FOR UPDATE 行锁锁定候补队首（命中 idx_activity_status_id 复合索引），防止并发双转正
-            QueryWrapper<Waitlist> waitQuery = new QueryWrapper<>();
-            waitQuery.eq("activity_id", activityId)
-                    .eq("status", 0)
-                    .orderByAsc("id")
-                    .last("LIMIT 1 FOR UPDATE");
-            Waitlist next = waitlistMapper.selectOne(waitQuery);
-            if (next == null) {
-                break;
-            }
+        // 1. 事务内按 id 升序加行锁（FOR UPDATE）锁定本场所有排队中的候补记录，防止并发双转正与交叉死锁
+        QueryWrapper<Waitlist> waitQuery = new QueryWrapper<>();
+        waitQuery.eq("activity_id", activityId)
+                .eq("status", 0)
+                .orderByAsc("id")
+                .last("FOR UPDATE");
+        List<Waitlist> pendingList = waitlistMapper.selectList(waitQuery);
 
-            String candidateNo = next.getStudentNo();
-            // 2. 转正前二次资格校验：信用分、重复预约与同期讲座时间冲突
-            if (!isEligibleForPromotion(candidateNo, activity)) {
+        List<Waitlist> eligibleList = new ArrayList<>();
+        Map<String, Integer> scoreMap = new HashMap<>();
+
+        // 2. 对所有排队候补做二次资格校验（信用分 ≥ 60、未重复报名、无同期冲突），不合格标记跳过
+        for (Waitlist candidate : pendingList) {
+            String studentNo = candidate.getStudentNo();
+            Student student = studentMapper.selectOne(new QueryWrapper<Student>().eq("student_no", studentNo));
+            int credit = (student == null || student.getCreditScore() == null) ? -1 : student.getCreditScore();
+            if (student == null || credit < MIN_CREDIT_SCORE || !isEligibleForPromotion(studentNo, activity)) {
                 UpdateWrapper<Waitlist> skipUpdate = new UpdateWrapper<>();
-                skipUpdate.eq("id", next.getId())
+                skipUpdate.eq("id", candidate.getId())
                         .eq("status", 0)
                         .set("status", 2);
                 waitlistMapper.update(null, skipUpdate);
                 continue;
             }
+            eligibleList.add(candidate);
+            scoreMap.put(studentNo, credit);
+        }
 
-            // 3. 条件原子抢占该候补单状态（0 -> 1）
+        // 3. 优先选取当前信用分最高的候补者；若最高分有多人并列，则随机抽取 1 人转正
+        if (!eligibleList.isEmpty()) {
+            int maxCredit = eligibleList.stream()
+                    .mapToInt(w -> scoreMap.getOrDefault(w.getStudentNo(), 0))
+                    .max()
+                    .orElse(0);
+
+            List<Waitlist> topCandidates = eligibleList.stream()
+                    .filter(w -> scoreMap.getOrDefault(w.getStudentNo(), 0) == maxCredit)
+                    .toList();
+
+            Waitlist chosen = topCandidates.size() == 1
+                    ? topCandidates.get(0)
+                    : topCandidates.get(RANDOM.nextInt(topCandidates.size()));
+
             UpdateWrapper<Waitlist> claimUpdate = new UpdateWrapper<>();
-            claimUpdate.eq("id", next.getId())
+            claimUpdate.eq("id", chosen.getId())
                     .eq("status", 0)
                     .set("status", 1);
-            if (waitlistMapper.update(null, claimUpdate) == 0) {
-                continue;
+            if (waitlistMapper.update(null, claimUpdate) == 1) {
+                String winnerNo = chosen.getStudentNo();
+                QueryWrapper<Reservation> existingQuery = new QueryWrapper<>();
+                existingQuery.eq("activity_id", activityId).eq("student_no", winnerNo);
+                Reservation existing = reservationMapper.selectOne(existingQuery);
+                upsertActiveReservation(activityId, winnerNo, existing);
+                return winnerNo;
             }
-
-            // 4. 写入或恢复正式预约单
-            QueryWrapper<Reservation> existingQuery = new QueryWrapper<>();
-            existingQuery.eq("activity_id", activityId).eq("student_no", candidateNo);
-            Reservation existing = reservationMapper.selectOne(existingQuery);
-            upsertActiveReservation(activityId, candidateNo, existing);
-            return candidateNo;
         }
 
         // 无合格候补者：将名额安全退回名额池（兜底保证 remaining_quota 不超过 total_quota）

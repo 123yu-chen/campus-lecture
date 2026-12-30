@@ -1022,7 +1022,7 @@
     async function joinWaitlist(activityId) {
       if (!ensureStudentLogin()) return;
       const res = await api(`/api/reservation/waitlist?activityId=${activityId}`, { method: 'POST' }, 'student');
-      toast(res.code === 0 ? '已加入候补队列！有人退票将按顺序自动补位' : res.message, res.code === 0);
+      toast(res.code === 0 ? '已加入候补队列！有空额时将按「高信用优先、同分随机」自动补位' : res.message, res.code === 0);
       refreshCurrentView();
     }
 
@@ -1268,7 +1268,7 @@
     }
 
     async function releaseUnchecked(activityId) {
-      if (!confirm('确定释放该讲座所有“已预约但未签到”的名额吗？\n未签到学生将各扣 20 信用分，名额将按顺序补给候补同学。')) {
+      if (!confirm('确定释放该讲座所有“已预约但未签到”的名额吗？\n未签到学生将各扣 20 信用分，名额将按「高信用优先、同分随机」规则自动补给候补同学。')) {
         return;
       }
       const res = await api(`/api/reservation/release-unchecked?activityId=${activityId}`, { method: 'POST' }, 'admin');
